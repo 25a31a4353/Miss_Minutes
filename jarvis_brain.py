@@ -24,6 +24,7 @@ from ai.groq_provider import GroqProvider
 from ai.mock_provider import MockAIProvider
 from ai.prompts import JARVIS_SYSTEM_PROMPT
 from actions.schemas import CapabilityRequest
+from config.settings import is_placeholder_secret
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,7 @@ def get_ai_provider() -> AIProvider:
     # 1. Google Gemini
     gemini_key = os.environ.get("GEMINI_API_KEY")
     gemini_model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-    if gemini_key and gemini_key.strip():
+    if gemini_key and not is_placeholder_secret(gemini_key):
         providers.append(GeminiProvider(api_key=gemini_key.strip(), default_model=gemini_model))
 
     # 2. OpenAI / Ollama / OpenRouter
@@ -74,19 +75,20 @@ def get_ai_provider() -> AIProvider:
     openai_key = os.environ.get("OPENAI_API_KEY")
     openai_base = os.environ.get("OPENAI_BASE_URL")
     openai_model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
-    if (openai_key and openai_key.strip()) or openai_base:
-        providers.append(OpenAIProvider(api_key=openai_key, base_url=openai_base, default_model=openai_model))
+    if (openai_key and not is_placeholder_secret(openai_key)) or (openai_base and openai_base.strip()):
+        clean_oa_key = None if is_placeholder_secret(openai_key) else openai_key.strip()
+        providers.append(OpenAIProvider(api_key=clean_oa_key, base_url=openai_base, default_model=openai_model))
 
     # 3. Groq Fast Inference
     groq_key = os.environ.get("GROQ_API_KEY") or _get_api_key()
-    if groq_key and groq_key.strip():
+    if groq_key and not is_placeholder_secret(groq_key):
         providers.append(GroqProvider(api_key=groq_key.strip()))
 
     # 4. Hugging Face Serverless Inference
     from ai.hf_provider import HuggingFaceProvider
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_API_KEY")
     hf_model = os.environ.get("HF_MODEL", "meta-llama/Llama-3.3-70B-Instruct")
-    if hf_token and hf_token.strip():
+    if hf_token and not is_placeholder_secret(hf_token):
         providers.append(HuggingFaceProvider(api_token=hf_token.strip(), default_model=hf_model))
 
     # 5. Free High-Speed Intelligence
@@ -169,7 +171,15 @@ def think(q: str, is_online: bool = True, context: Optional[Any] = None) -> str:
     )
 
     history_msgs = list(_history)
-    history_msgs.append({"role": "user", "content": q})
+    if context and hasattr(context, "get_turns"):
+        try:
+            for turn in context.get_turns(limit=getattr(context, "max_turns", 6)):
+                role = "user" if str(getattr(turn.sender, "value", turn.sender)).lower() == "user" else "assistant"
+                history_msgs.append({"role": role, "content": turn.content})
+        except Exception:
+            pass
+    if not history_msgs or history_msgs[-1].get("content") != q:
+        history_msgs.append({"role": "user", "content": q})
 
     try:
         resp = provider.generate_chat_response(history_msgs, config=cfg)

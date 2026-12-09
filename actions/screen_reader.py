@@ -73,7 +73,8 @@ def capture_screen_image() -> Optional[str]:
             f"$bmp.Save('{tf_path}', [Drawing.Imaging.ImageFormat]::Png); "
             f"$g.Dispose(); $bmp.Dispose()"
         )
-        subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], check=True, timeout=5)
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], check=True, timeout=5, creationflags=creation_flags)
         if os.path.exists(tf_path) and os.path.getsize(tf_path) > 1000:
             return tf_path
     except Exception as exc:
@@ -112,11 +113,13 @@ def ocr_image_windows(image_path: str) -> str:
     Do-Ocr
     """
     try:
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps_script],
             capture_output=True,
             text=True,
             timeout=8,
+            creationflags=creation_flags,
         )
         return proc.stdout.strip()
     except Exception as exc:
@@ -158,3 +161,45 @@ class ScreenReaderService:
             "extracted_text": cleaned_text,
             "context_description": context_desc,
         }
+
+
+def build_screen_research_query(
+    active_window: str,
+    extracted_text: str,
+    user_query: Optional[str] = None,
+) -> str:
+    """
+    Constructs a concise, high-signal web research query from captured screen text
+    and an optional user question (e.g., an error message or topic visible on screen).
+    """
+    import re
+
+    clean_user_q = (user_query or "").strip()
+    generic_markers = {
+        "analyze screen content", "read my screen", "read screen",
+        "screen", "and search", "search the web", "answer this", "explain",
+    }
+    if clean_user_q and clean_user_q.lower() not in generic_markers and len(clean_user_q) > 8:
+        # Combine user question with compact screen context
+        if extracted_text:
+            snippet = " ".join(extracted_text.split()[:16])
+            return f"{clean_user_q} ({snippet})"
+        return clean_user_q
+
+    if extracted_text:
+        # Prioritize error lines / question lines if visible on screen
+        for line in extracted_text.splitlines():
+            s = line.strip()
+            if any(k in s.lower() for k in ("error", "exception", "traceback", "how to", "what is", "?")):
+                return " ".join(s.split()[:14])
+        # Otherwise use first informative words from screen OCR
+        words = re.findall(r"[A-Za-z0-9_.\-]{2,}", extracted_text)
+        if words:
+            return " ".join(words[:10])
+
+    if active_window:
+        # Strip common app suffix like "- Google Chrome" or "- Visual Studio Code"
+        topic = active_window.split(" - ")[0].strip()
+        return topic or active_window
+
+    return "screen content"

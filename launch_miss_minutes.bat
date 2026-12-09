@@ -12,7 +12,8 @@ REM ============================================================================
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
-REM Determine Python executable (.venv preferred over system)
+REM Determine Python executable (.venv preferred over system).
+REM Skip the blocked Microsoft Store/WindowsApps alias when resolving PATH.
 set "PYTHON_EXE="
 set "PYTHONW_EXE="
 
@@ -23,21 +24,20 @@ if exist "%~dp0.venv\Scripts\python.exe" (
     set "PYTHON_EXE=%~dp0.venv\Scripts\python.exe"
 )
 
-if not defined PYTHONW_EXE (
-    where pythonw >nul 2>&1
-    if !errorlevel! equ 0 (
-        for /f "tokens=*" %%i in ('where pythonw') do (
-            if not defined PYTHONW_EXE set "PYTHONW_EXE=%%i"
-        )
+if not defined PYTHON_EXE if exist "%LocalAppData%\Programs\Python\Python314\python.exe" set "PYTHON_EXE=%LocalAppData%\Programs\Python\Python314\python.exe"
+if not defined PYTHON_EXE if exist "%LocalAppData%\Programs\Python\Python313\python.exe" set "PYTHON_EXE=%LocalAppData%\Programs\Python\Python313\python.exe"
+if not defined PYTHON_EXE (
+    for /f "delims=" %%i in ('where python 2^>nul') do (
+        echo %%i | findstr /i /c:"WindowsApps" >nul
+        if errorlevel 1 if not defined PYTHON_EXE set "PYTHON_EXE=%%i"
     )
 )
-
-if not defined PYTHON_EXE (
-    where python >nul 2>&1
-    if !errorlevel! equ 0 (
-        for /f "tokens=*" %%i in ('where python') do (
-            if not defined PYTHON_EXE set "PYTHON_EXE=%%i"
-        )
+if not defined PYTHONW_EXE if exist "%LocalAppData%\Programs\Python\Python314\pythonw.exe" set "PYTHONW_EXE=%LocalAppData%\Programs\Python\Python314\pythonw.exe"
+if not defined PYTHONW_EXE if exist "%LocalAppData%\Programs\Python\Python313\pythonw.exe" set "PYTHONW_EXE=%LocalAppData%\Programs\Python\Python313\pythonw.exe"
+if not defined PYTHONW_EXE (
+    for /f "delims=" %%i in ('where pythonw 2^>nul') do (
+        echo %%i | findstr /i /c:"WindowsApps" >nul
+        if errorlevel 1 if not defined PYTHONW_EXE set "PYTHONW_EXE=%%i"
     )
 )
 

@@ -24,7 +24,7 @@ from voice.device import AudioDeviceManager
 from voice.microphone import MicrophoneDevice
 from voice.audio_player import AudioPlayer
 from voice.stt import FasterWhisperSTTProvider, MockSTTProvider, SpeechToTextProvider, TranscriptionResult
-from voice.tts import EdgeTTSProvider, MockTTSProvider, TTSAudioResult, TextToSpeechProvider
+from voice.tts import EdgeTTSProvider, MockTTSProvider, ResilientTTSProvider, TTSAudioResult, TextToSpeechProvider
 from voice.voices import AgentVoiceProfile, get_voice_profile
 from voice.wake import AcousticWakeWordDetector, MockWakeWordDetector, WakeWordDetector, WakeWordEvent
 
@@ -58,9 +58,12 @@ class VoiceService:
             google_stt = MultilingualGoogleSTTProvider(fallback_provider=whisper_fb)
             self._stt = google_stt if google_stt.is_available() else whisper_fb
 
-        self._tts = tts_provider or (
-            EdgeTTSProvider() if EdgeTTSProvider().is_available() else MockTTSProvider()
-        )
+        if tts_provider is not None:
+            self._tts = tts_provider
+        elif EdgeTTSProvider().is_available():
+            self._tts = ResilientTTSProvider(primary=EdgeTTSProvider(), fallback=MockTTSProvider())
+        else:
+            self._tts = MockTTSProvider()
         self._wake = wake_detector or AcousticWakeWordDetector()
         self._mic = microphone or MicrophoneDevice()
         self._player = audio_player or AudioPlayer(is_online=is_assistant_online)

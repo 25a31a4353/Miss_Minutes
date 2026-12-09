@@ -141,7 +141,7 @@ def test_app_initializes_without_api_keys(qapp: QApplication) -> None:
     assert app.overlay.width() == 150
     assert app.overlay.height() == 170
     assert app.controller.width() == 310
-    assert app.controller.height() == 365
+    assert app.controller.height() == 415
 
 
 def test_app_shutdown_cleans_up_state(qapp: QApplication) -> None:

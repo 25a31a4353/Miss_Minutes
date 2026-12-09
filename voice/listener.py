@@ -11,6 +11,7 @@ Eliminates the need for manual microphone clicks:
 
 from __future__ import annotations
 
+from collections import deque
 import io
 import logging
 import math
@@ -102,6 +103,7 @@ class ContinuousVoiceListener(QThread):
             ambient_energy = 220.0
             energy_threshold = 320.0
 
+            pre_roll: deque[bytes] = deque(maxlen=7)  # ~0.45s pre-speech ring buffer so word onsets aren't clipped
             recording_frames: list[bytes] = []
             is_speaking = False
             silence_start_time = 0.0
@@ -114,9 +116,9 @@ class ContinuousVoiceListener(QThread):
                 channels=1,
             ) as stream:
                 while self._running:
-                    # Echo guard or offline check
+                    # Echo guard or offline check (near-zero CPU idle sleep)
                     if self._paused or not self._online:
-                        time.sleep(0.04)
+                        time.sleep(0.05)
                         if recording_frames:
                             recording_frames.clear()
                             is_speaking = False
@@ -128,25 +130,24 @@ class ContinuousVoiceListener(QThread):
                         time.sleep(0.01)
                         continue
 
-                    # Calculate RMS audio energy
-                    count = len(data) // 2
-                    if count == 0:
+                    # Vectorized C-level RMS audio energy via numpy (orders of magnitude lighter than Python loop)
+                    samples = np.frombuffer(data, dtype=np.int16)
+                    if samples.size == 0:
                         continue
-                    shorts = struct.unpack(f"<{count}h", data)
-                    sum_squares = sum(s * s for s in shorts)
-                    rms = math.sqrt(sum_squares / count)
+                    rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2)))
 
-                    # Update ambient noise floor slowly when quiet
+                    # Update ambient noise floor slowly when quiet and preserve pre-roll buffer
                     if not is_speaking:
+                        pre_roll.append(bytes(data))
                         ambient_energy = 0.96 * ambient_energy + 0.04 * min(rms, 500.0)
-                        energy_threshold = max(260.0, ambient_energy * 1.30)
+                        energy_threshold = max(240.0, ambient_energy * 1.28)
 
                     # Voice Activity Detection
                     if rms > energy_threshold:
                         if not is_speaking:
                             is_speaking = True
                             speech_start_time = time.time()
-                            recording_frames.clear()
+                            recording_frames = list(pre_roll)
                             if not self._is_quiet:
                                 self.speech_started.emit()
                         silence_start_time = 0.0
@@ -160,13 +161,8 @@ class ContinuousVoiceListener(QThread):
                             duration = time.time() - speech_start_time
                             if duration >= 0.35 and recording_frames:
                                 raw_pcm = b"".join(recording_frames)
-                                # Check total speech RMS
-                                c = len(raw_pcm) // 2
-                                if c > 0:
-                                    s_arr = struct.unpack(f"<{c}h", raw_pcm[:c*2])
-                                    total_rms = math.sqrt(sum(s * s for s in s_arr) / c)
-                                else:
-                                    total_rms = 0.0
+                                s_arr = np.frombuffer(raw_pcm, dtype=np.int16)
+                                total_rms = float(np.sqrt(np.mean(s_arr.astype(np.float32) ** 2))) if s_arr.size else 0.0
 
                                 if total_rms >= 180.0 and not self._is_quiet:
                                     wav_bytes = create_wav_bytes(raw_pcm, sample_rate=self._sample_rate)

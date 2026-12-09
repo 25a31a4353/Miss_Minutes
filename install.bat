@@ -10,8 +10,18 @@ echo   🕒 WELCOME TO MISS MINUTES & JARVIS AI ASSISTANT SETUP 🕒
 echo ==================================================================
 echo.
 
-python --version >nul 2>&1
-if %errorlevel% neq 0 (
+REM Prefer a real per-user Python installation over the blocked WindowsApps alias.
+set "PYTHON_EXE="
+if exist "%~dp0.venv\Scripts\python.exe" set "PYTHON_EXE=%~dp0.venv\Scripts\python.exe"
+if not defined PYTHON_EXE if exist "%LocalAppData%\Programs\Python\Python314\python.exe" set "PYTHON_EXE=%LocalAppData%\Programs\Python\Python314\python.exe"
+if not defined PYTHON_EXE if exist "%LocalAppData%\Programs\Python\Python313\python.exe" set "PYTHON_EXE=%LocalAppData%\Programs\Python\Python313\python.exe"
+if not defined PYTHON_EXE (
+    for /f "delims=" %%i in ('where python 2^>nul') do (
+        echo %%i | findstr /i /c:"WindowsApps" >nul
+        if errorlevel 1 if not defined PYTHON_EXE set "PYTHON_EXE=%%i"
+    )
+)
+if not defined PYTHON_EXE (
     echo [ERROR] Python is not installed or not in your PATH.
     echo Please install Python 3.10+ from https://www.python.org/
     pause
@@ -19,11 +29,11 @@ if %errorlevel% neq 0 (
 )
 
 echo [OK] Python detected:
-python --version
+"%PYTHON_EXE%" --version
 
 if not exist ".venv" (
     echo [*] Creating isolated virtual environment (.venv)...
-    python -m venv .venv
+    "%PYTHON_EXE%" -m venv .venv
 ) else (
     echo [OK] Existing virtual environment found.
 )

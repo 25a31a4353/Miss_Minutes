@@ -20,6 +20,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional, Union
 from pydantic import BaseModel, Field
+from voice.mood import estimate_voice_mood
 
 # PyAV 19+ compatibility patch for faster-whisper on Python 3.14:
 # av.open() in PyAV 19 removed the 'metadata_errors' keyword argument.
@@ -43,6 +44,8 @@ class TranscriptionResult(BaseModel):
     confidence: float = Field(default=1.0, ge=0.0, le=1.0, description="Transcription confidence score.")
     is_code_switched: bool = Field(default=False, description="Flag indicating mixed multilingual speech.")
     duration_seconds: float = Field(default=0.0, ge=0.0, description="Duration of audio processed.")
+    voice_mood: str = Field(default="neutral", description="Approximate local response-style mood signal.")
+    mood_confidence: float = Field(default=0.0, ge=0.0, le=1.0, description="Confidence in the local mood signal.")
 
     @property
     def is_empty(self) -> bool:
@@ -136,11 +139,15 @@ class MultilingualGoogleSTTProvider(SpeechToTextProvider):
             with sr.AudioFile(audio_path) as source:
                 audio_record = r.record(source)
 
-            # Determine primary language target (defaulting to Telugu for natural vernacular recognition)
-            target_langs = ["te-IN", "en-IN"] if not language_hint or language_hint.startswith("te") else ["en-IN", "te-IN"]
+            # Prefer en-IN first so English and Romanized Tenglish commands aren't mangled into Telugu script;
+            # fall back to te-IN for pure Telugu speech (or when language_hint='te').
+            if language_hint and language_hint.lower() == "te":
+                target_langs = ["te-IN", "en-IN"]
+            else:
+                target_langs = ["en-IN", "te-IN"]
 
             text = ""
-            detected_lang = "te"
+            detected_lang = "en"
             for lang in target_langs:
                 try:
                     text = r.recognize_google(audio_record, language=lang).strip()
@@ -158,18 +165,22 @@ class MultilingualGoogleSTTProvider(SpeechToTextProvider):
                 # Code-switching detection
                 is_code = False
                 lower = text.lower()
-                has_telugu = any(k in lower for k in ("cheyyi", "chesi", "paata", "ante", "enti", "naaku", "oka", "choodu", "undhi", "undi")) or bool(re.search(r"[\u0c00-\u0c7f]", text))
-                has_english = any(k in lower for k in ("open", "play", "youtube", "chrome", "whatsapp", "screen", "songs", "time", "quiet", "silent", "workload", "help"))
+                has_telugu = any(k in lower for k in ("cheyyi", "chesi", "paata", "ante", "enti", "naaku", "oka", "choodu", "undhi", "undi", "samayam", "penchu", "tagginchu", "matladu")) or bool(re.search(r"[\u0c00-\u0c7f]", text))
+                has_english = any(k in lower for k in ("open", "play", "youtube", "chrome", "whatsapp", "screen", "songs", "time", "quiet", "silent", "workload", "help", "search", "volume"))
                 if (has_telugu and has_english) or (detected_lang == "te" and has_english):
                     is_code = True
                     detected_lang = "te-en"
 
+                logger.info("STT [google] heard (%s): %r", detected_lang, text)
+                mood = estimate_voice_mood(audio_data if isinstance(audio_data, bytes) else None, text)
                 return TranscriptionResult(
                     raw_text=text,
                     language=detected_lang,
                     confidence=0.98,
                     is_code_switched=is_code,
                     duration_seconds=1.5,
+                    voice_mood=mood.label,
+                    mood_confidence=mood.confidence,
                 )
 
         except Exception as exc:
@@ -224,22 +235,62 @@ class FasterWhisperSTTProvider(SpeechToTextProvider):
             self._available = False
         return self._available
 
+    def _get_models_dir(self) -> str:
+        """Resolves a writable models cache directory."""
+        preferred = Path(os.environ.get("APP_DATA_DIR", Path.home() / ".miss_minutes")) / "models"
+        try:
+            preferred.mkdir(parents=True, exist_ok=True)
+            # Probe write/read permissions cleanly
+            probe = preferred / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return str(preferred)
+        except Exception:
+            fallback = Path(tempfile.gettempdir()) / "miss_minutes_models"
+            fallback.mkdir(parents=True, exist_ok=True)
+            return str(fallback)
+
     def _get_model(self):
-        """Lazy loads the WhisperModel."""
+        """Lazy loads the WhisperModel with offline/local-files resilience."""
         if self._model is None:
             if not self.is_available():
                 raise RuntimeError("faster-whisper is not installed or available.")
             from faster_whisper import WhisperModel
-            models_dir = str(Path.home() / ".miss_minutes" / "models")
-            os.makedirs(models_dir, exist_ok=True)
+            models_dir = self._get_models_dir()
             logger.info("Initializing faster-whisper model: %s on %s (cache: %s)...", self._model_size, self._device, models_dir)
-            self._model = WhisperModel(
-                self._model_size,
-                device=self._device,
-                compute_type=self._compute_type,
-                download_root=models_dir,
-            )
+            try:
+                self._model = WhisperModel(
+                    self._model_size,
+                    device=self._device,
+                    compute_type=self._compute_type,
+                    download_root=models_dir,
+                )
+            except Exception as exc:
+                logger.warning("faster-whisper online/cache load failed (%s); trying local_files_only=True", exc)
+                self._model = WhisperModel(
+                    self._model_size,
+                    device=self._device,
+                    compute_type=self._compute_type,
+                    download_root=models_dir,
+                    local_files_only=True,
+                )
         return self._model
+
+    @staticmethod
+    def _is_silent_audio(audio_data: Union[bytes, Path, str], rms_threshold: float = 100.0) -> bool:
+        """Fast energy check on WAV bytes to skip heavy transcription on pure silence."""
+        if not isinstance(audio_data, bytes):
+            return False
+        pcm = audio_data[44:] if audio_data.startswith(b"RIFF") else audio_data
+        if len(pcm) < 640:
+            return True
+        import math, struct
+        c = len(pcm) // 2
+        if c <= 0:
+            return True
+        shorts = struct.unpack(f"<{c}h", pcm[:c * 2])
+        rms = math.sqrt(sum(s * s for s in shorts) / c)
+        return rms < rms_threshold
 
     def transcribe(
         self,
@@ -250,9 +301,26 @@ class FasterWhisperSTTProvider(SpeechToTextProvider):
         Transcribes audio data into verbatim text.
         Guarantees:
         - Never force-translates Telugu into English.
-        - Returns empty result for silence.
+        - Returns empty result for silence without downloading/crashing.
         """
-        model = self._get_model()
+        if self._is_silent_audio(audio_data):
+            return TranscriptionResult(
+                raw_text="",
+                language=language_hint or "en",
+                confidence=0.0,
+                duration_seconds=0.0,
+            )
+
+        try:
+            model = self._get_model()
+        except Exception as exc:
+            logger.warning("faster-whisper model unavailable: %s", exc)
+            return TranscriptionResult(
+                raw_text="",
+                language="unknown",
+                confidence=0.0,
+                duration_seconds=0.0,
+            )
 
         # Handle in-memory bytes by writing to a temporary audio file
         temp_file_to_clean: Optional[str] = None
@@ -274,6 +342,7 @@ class FasterWhisperSTTProvider(SpeechToTextProvider):
                 audio_input,
                 language=whisper_lang,
                 task="transcribe",  # Never "translate" to English
+                initial_prompt="Hey Miss Minutes, Jarvis, open Chrome, WhatsApp, YouTube, Notepad, read my screen, what time is it, samayam entha, volume penchu.",
                 beam_size=5,
                 vad_filter=True,  # Voice activity filter to eliminate pure silence
             )
@@ -287,18 +356,22 @@ class FasterWhisperSTTProvider(SpeechToTextProvider):
             # Check for Telugu-English code-switching in text
             if full_text:
                 lower = full_text.lower()
-                has_telugu = any(k in lower for k in ("cheyyi", "chesi", "paata", "ante", "enti", "naaku", "oka"))
-                has_english = any(k in lower for k in ("open", "play", "youtube", "chrome", "songs", "quantum"))
+                has_telugu = any(k in lower for k in ("cheyyi", "chesi", "cheyyandi", "paata", "paatalu", "ante", "enti", "naaku", "oka", "choodu", "cheppu", "kavali", "navvinchu"))
+                has_english = any(k in lower for k in ("open", "play", "youtube", "chrome", "songs", "quantum", "screen", "read", "answer", "explain", "search"))
                 if (detected_lang == "te" and has_english) or (has_telugu and has_english):
                     is_code_switched = True
                     detected_lang = "te-en"
+                logger.info("STT [faster-whisper] heard (%s): %r", detected_lang, full_text)
 
+            mood = estimate_voice_mood(audio_data if isinstance(audio_data, bytes) else None, full_text)
             return TranscriptionResult(
                 raw_text=full_text,
                 language=detected_lang,
                 confidence=float(info.language_probability or 1.0) if full_text else 0.0,
                 is_code_switched=is_code_switched,
                 duration_seconds=float(info.duration or 0.0),
+                voice_mood=mood.label,
+                mood_confidence=mood.confidence,
             )
         except Exception as exc:
             logger.error("faster-whisper transcription failed: %s", exc)

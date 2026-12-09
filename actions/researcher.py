@@ -51,31 +51,8 @@ class RapidResearcher:
             if now - ts < self._cache_ttl:
                 return cached_result
 
-        # 1. Attempt AI Provider generation first (Gemini / Groq / Free Intelligence)
-        if self._ai_provider and hasattr(self._ai_provider, "is_available") and self._ai_provider.is_available():
-            try:
-                from ai.provider import ModelConfig
-                user_ctx = f"\n{user_context_prompt}" if user_context_prompt else ""
-                prompt = (
-                    f"User question or research topic: '{clean_topic}'.\n"
-                    f"Screen context (if any): '{context or 'None'}'.{user_ctx}\n"
-                    f"Provide a concise, clear, and accurate explanation in 2-3 sentences in modern Telugu mixed naturally with English "
-                    f"(spoken Telugu-English / Tenglish: 'Idhi chala interesting topic...', 'Basically enti ante...')."
-                )
-                cfg = ModelConfig(temperature=0.4, max_tokens=250)
-                resp = self._ai_provider.generate_text(prompt, config=cfg)
-                if resp and resp.content and resp.content.strip():
-                    result = {
-                        "topic": clean_topic,
-                        "summary": resp.content.strip(),
-                        "source": "AI Intelligence",
-                    }
-                    self._cache[cache_key] = (now, result)
-                    return result
-            except Exception as exc:
-                logger.debug("AI provider research call failed: %s", exc)
-
-        # 2. Run Wikipedia & DuckDuckGo concurrently in parallel threads for zero lag
+        # 1. Always collect web evidence first. The model may synthesize facts,
+        # but it must not silently answer a research request from memory alone.
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             wiki_future = executor.submit(self._query_wikipedia, clean_topic)
             ddg_future = executor.submit(self._query_duckduckgo, clean_topic)
@@ -91,11 +68,50 @@ class RapidResearcher:
             except Exception:
                 pass
 
+        web_evidence = []
+        if wiki_summary:
+            web_evidence.append(f"Wikipedia: {wiki_summary}")
+        if ddg_summary:
+            web_evidence.append(f"DuckDuckGo: {ddg_summary}")
+
+        # 2. Synthesize the collected evidence (or screen/AI reasoning if web sources returned empty).
+        if self._ai_provider and hasattr(self._ai_provider, "is_available") and self._ai_provider.is_available():
+            try:
+                from ai.provider import ModelConfig
+                user_ctx = f"\n{user_context_prompt}" if user_context_prompt else ""
+                evidence_block = (
+                    "Fresh web evidence:\n- " + "\n- ".join(web_evidence)
+                    if web_evidence
+                    else "Fresh web evidence: None returned (answer carefully from observed screen context / verified knowledge and note if external lookup was unavailable)."
+                )
+                prompt = (
+                    f"User question or research topic: '{clean_topic}'.\n"
+                    f"Observed screen context (if any): '{context or 'None'}'.\n"
+                    f"{evidence_block}"
+                    f"{user_ctx}\nGive a concise, accurate answer in natural English, Telugu, or Tenglish matching the user's question. "
+                    f"Do not invent facts beyond the evidence; mention uncertainty when sources are thin."
+                )
+                cfg = ModelConfig(temperature=0.35, max_tokens=300)
+                resp = self._ai_provider.generate_text(prompt, config=cfg)
+                if resp and resp.content and resp.content.strip():
+                    sources = [s for s, v in (("Wikipedia", wiki_summary), ("DuckDuckGo", ddg_summary)) if v]
+                    result = {
+                        "topic": clean_topic,
+                        "summary": resp.content.strip(),
+                        "source": "Web evidence + AI synthesis" if web_evidence else "AI Intelligence",
+                        "sources": sources,
+                    }
+                    self._cache[cache_key] = (now, result)
+                    return result
+            except Exception as exc:
+                logger.debug("AI evidence synthesis failed: %s", exc)
+
         if wiki_summary:
             result = {
                 "topic": clean_topic,
                 "summary": wiki_summary,
                 "source": "Wikipedia",
+                "sources": ["Wikipedia"],
             }
             self._cache[cache_key] = (now, result)
             return result
@@ -105,6 +121,7 @@ class RapidResearcher:
                 "topic": clean_topic,
                 "summary": ddg_summary,
                 "source": "DuckDuckGo",
+                "sources": ["DuckDuckGo"],
             }
             self._cache[cache_key] = (now, result)
             return result

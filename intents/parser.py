@@ -30,6 +30,63 @@ TELUGU_ROMAN_KEYWORDS = {
 
 TELUGU_UNICODE_PATTERN = re.compile(r"[\u0c00-\u0c7f]")
 
+_TELUGU_SCRIPT_NORMALIZATIONS: tuple[tuple[str, str], ...] = (
+    ("గూగుల్ క్రోమ్", "google chrome"),
+    ("క్రోమ్", "chrome"),
+    ("వాట్సాప్", "whatsapp"),
+    ("యూట్యూబ్", "youtube"),
+    ("గూగుల్", "google"),
+    ("నోట్ప్యాడ్", "notepad"),
+    ("నోట్ ప్యాడ్", "notepad"),
+    ("కాలిక్యులేటర్", "calculator"),
+    ("ఓపెన్", "open"),
+    ("తెరువు", "teruvu"),
+    ("చెయ్యి", "cheyyi"),
+    ("చేయి", "cheyyi"),
+    ("చేయండి", "cheyyi"),
+    ("సమయం ఎంత", "samayam entha"),
+    ("టైం ఎంత", "time entha"),
+    ("సమయం", "samayam"),
+    ("టైం", "time"),
+    ("ఎంత", "entha"),
+    ("వాల్యూమ్", "volume"),
+    ("సౌండ్", "sound"),
+    ("పెంచు", "penchu"),
+    ("తగ్గించు", "tagginchu"),
+    ("మ్యూట్", "mute"),
+    ("స్క్రీన్ మీద", "screen meedha"),
+    ("స్క్రీన్", "screen"),
+    ("చూడు", "choodu"),
+    ("పాటలు", "paatalu"),
+    ("పాట", "paata"),
+    ("ప్లే", "play"),
+    ("సెర్చ్", "search"),
+    ("బ్యాటరీ", "battery"),
+    ("సైలెంట్ గా ఉండు", "silent ga undu"),
+    ("సైలెంట్", "silent"),
+    ("ఆగు", "aagu"),
+    ("మాట్లాడు", "matladu"),
+    ("ఎలా ఉన్నావు", "ela unnavu"),
+    ("బాగున్నావా", "bagunnava"),
+    ("నువ్వు ఎవరు", "nuvvu evaru"),
+    ("అంటే ఏంటి", "ante enti"),
+    ("ఏమిటి", "emiti"),
+    ("ఏంటి", "enti"),
+    ("చెప్పు", "cheppu"),
+    ("నమస్కారం", "namaskaram"),
+)
+
+
+def _normalize_telugu_script(text: str) -> str:
+    """Translates common Telugu Unicode command words into Romanized equivalents for matching."""
+    out = text.lower()
+    if not TELUGU_UNICODE_PATTERN.search(out):
+        return out
+    for te_phrase, roman in _TELUGU_SCRIPT_NORMALIZATIONS:
+        if te_phrase in out:
+            out = out.replace(te_phrase, f" {roman} ")
+    return " ".join(out.split())
+
 
 class IntentParser:
     """
@@ -42,8 +99,12 @@ class IntentParser:
     - Operates with an AI provider when available, or deterministic rules when offline.
     """
 
-    def __init__(self, ai_provider: Optional[AIProvider] = None):
+    def __init__(self, ai_provider: Optional[AIProvider] = None, learner: Optional[object] = None):
         self._provider = ai_provider
+        self._learner = learner
+
+    def set_learner(self, learner: Optional[object]) -> None:
+        self._learner = learner
 
     def detect_language(self, transcript: str) -> LanguageCode:
         """
@@ -75,10 +136,11 @@ class IntentParser:
 
         return LanguageCode.EN
 
-    def parse(self, transcript: str) -> StructuredIntent:
+    def parse(self, transcript: str, learner: Optional[object] = None) -> StructuredIntent:
         """
         Parses a speech/text transcript into a StructuredIntent.
-        If an AI provider is active, uses structured generation; otherwise uses deterministic parser.
+        Uses learned corrections/aliases and high-confidence deterministic fast-path first,
+        then falls back to an active AI provider for ambiguous conversational intents.
         """
         clean_text = transcript.strip()
         if not clean_text:
@@ -90,8 +152,50 @@ class IntentParser:
                 preferred_agent="miss_minutes",
             )
 
-        # 1. If AI provider is available, attempt structured extraction
-        if self._provider and self._provider.is_available():
+        active_learner = learner or self._learner
+        parse_input = clean_text
+        if active_learner is not None:
+            # 0a. Exact/normalized learned correction override
+            if hasattr(active_learner, "lookup_learned_intent"):
+                override = active_learner.lookup_learned_intent(clean_text)
+                if override and override.get("intent"):
+                    try:
+                        intent_enum = IntentType(override["intent"])
+                        lang = self.detect_language(clean_text)
+                        return StructuredIntent(
+                            intent=intent_enum,
+                            language=lang,
+                            raw_transcript=clean_text,
+                            confidence=0.99,
+                            entities=IntentEntities(
+                                target=override.get("target"),
+                                app_name=override.get("target") if intent_enum == IntentType.OPEN_APP else None,
+                                query=override.get("query"),
+                            ),
+                            requires_action=intent_enum not in (IntentType.CHAT, IntentType.QUESTION, IntentType.UNKNOWN),
+                            preferred_agent="miss_minutes" if intent_enum in (IntentType.CHAT, IntentType.QUESTION) else "jarvis",
+                            reasoning="Matched learned user intent correction",
+                        )
+                    except ValueError:
+                        pass
+
+            # 0b. Expand learned custom aliases prior to parsing
+            if hasattr(active_learner, "resolve_utterance_aliases"):
+                parse_input = active_learner.resolve_utterance_aliases(clean_text)
+
+        # 1. Fast-path deterministic parse (sub-millisecond for explicit commands)
+        det = self._parse_deterministic(parse_input)
+        det.raw_transcript = clean_text
+        if det.intent not in (IntentType.CHAT, IntentType.UNKNOWN) and det.confidence >= 0.94:
+            return det
+
+        # 2. If a real non-mock AI provider is active and utterance is conversational/ambiguous,
+        # let AI refine structured intent when helpful.
+        if (
+            self._provider
+            and self._provider.is_available()
+            and getattr(self._provider, "provider_id", "") not in ("mock", "resilient(mock)")
+        ):
             try:
                 from ai.provider import ModelConfig
                 config = ModelConfig(
@@ -100,14 +204,13 @@ class IntentParser:
                 )
                 prompt = (
                     f"Analyze this user transcript and extract structured intent.\n"
-                    f"Transcript: \"{clean_text}\""
+                    f"Transcript: \"{parse_input}\""
                 )
                 structured = self._provider.generate_structured(
                     prompt=prompt,
                     response_schema=StructuredIntent,
                     config=config,
                 )
-                # Ensure raw_transcript matches verbatim
                 structured.raw_transcript = clean_text
                 if structured.language == LanguageCode.EN or structured.language == LanguageCode.UNKNOWN:
                     detected = self.detect_language(clean_text)
@@ -115,19 +218,17 @@ class IntentParser:
                         structured.language = detected
                 return structured
             except Exception:
-                # Fail gracefully to deterministic fallback
                 pass
 
-        # 2. Deterministic rule-based parsing engine
-        return self._parse_deterministic(clean_text)
+        return det
 
     def _parse_deterministic(self, text: str) -> StructuredIntent:
         """
-        Deterministic parser supporting English, Telugu, and Telugu-English utterances.
+        Deterministic parser supporting English, Telugu (Unicode & Romanized), and code-switching.
         Used for tests, offline mode, and zero-API-key environments.
         """
         lang = self.detect_language(text)
-        lower = text.lower()
+        lower = _normalize_telugu_script(text)
         words = set(re.findall(r"\b\w+\b", lower))
 
         # 0a. Quiet / Standby command (e.g. "remain quiet", "be quiet", "silent ga undu", "quiet ga undu", "aagu", "paduko")
@@ -161,7 +262,7 @@ class IntentParser:
                 reasoning="User requested assistant to resume active conversation",
             )
 
-        # 0c. Screen Reading & Visual Inspection (e.g. "read my screen", "screen meedha emundi", "screen choodu", "explain this screen")
+        # 0c. Screen Reading & Visual Inspection + Screen-to-Web Question Answering
         if (
             "screen meedha" in lower
             or "screen meeda" in lower
@@ -171,19 +272,29 @@ class IntentParser:
             or "read screen" in lower
             or "look at my screen" in lower
             or "screen lo emundi" in lower
-            or ("screen" in words and any(w in lower for w in ("choodu", "read", "scan", "emundi", "explain", "text")))
+            or ("screen" in words and any(w in lower for w in ("choodu", "read", "scan", "emundi", "explain", "text", "answer", "search", "solve", "what", "enti")))
         ):
-            # Extract optional specific question about the screen
-            q = re.sub(r"(?:read\s+(?:my\s+)?screen|screen\s+meedha\s+emundi|screen\s+choodu|screen\s+scan\s+cheyyi|screen)", "", lower).strip(" '\",.!?")
+            # Preserve the user's question and flag if web research/answering is requested
+            wants_web_research = any(
+                w in lower for w in ("search", "web", "google", "research", "answer", "explain", "solve", "cheppu", "enti", "what", "why", "how")
+            )
+            q = re.sub(
+                r"(?:read\s+(?:my\s+)?screen|look\s+at\s+(?:my\s+)?screen|screen\s+meedha\s+emundi|screen\s+meedha|screen\s+choodu|screen\s+scan\s+cheyyi|what'?s\s+on\s+my\s+screen|and\s+search(?:\s+the\s+web)?(?:\s+for)?|search\s+the\s+web(?:\s+to)?|screen)",
+                " ",
+                lower,
+            ).strip(" '\",.!?")
             return StructuredIntent(
                 intent=IntentType.READ_SCREEN,
                 language=lang,
                 raw_transcript=text,
                 confidence=0.98,
-                entities=IntentEntities(query=q if q else "Analyze screen content"),
+                entities=IntentEntities(
+                    query=q if q else "Analyze screen content",
+                    additional_params={"search_web": wants_web_research},
+                ),
                 requires_action=True,
                 preferred_agent="jarvis",
-                reasoning="Screen reading and on-screen content analysis request",
+                reasoning="Screen reading and on-screen content + web analysis request",
             )
 
         # 1. Media play/pause (e.g. "paata aapu", "pause music", "music aapu", "pause cheyyi", "pause", "resume")
@@ -395,9 +506,14 @@ class IntentParser:
                     preferred_agent="jarvis",
                     reasoning="Website navigation request for Google",
                 )
-            # Check known applications
-            for known_app in ("whatsapp", "whats app", "wa", "notepad", "chrome", "google chrome", "calculator", "calc", "explorer", "edge", "terminal", "taskmgr", "task manager", "settings", "browser"):
-                if known_app in lower:
+            # Check known applications using word-boundary matching (longest first)
+            known_apps = (
+                "google chrome", "task manager", "whats app", "calculator",
+                "whatsapp", "notepad", "explorer", "terminal", "settings",
+                "taskmgr", "browser", "chrome", "edge", "calc", "wa",
+            )
+            for known_app in known_apps:
+                if re.search(rf"\b{re.escape(known_app)}\b", lower):
                     return StructuredIntent(
                         intent=IntentType.OPEN_APP,
                         language=lang,

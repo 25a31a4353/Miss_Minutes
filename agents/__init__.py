@@ -9,6 +9,7 @@ from agents.personalities import (
 from agents.context import SharedBoundedContext
 from agents.audit_log import AgentAuditLogger
 from agents.bus import AgentMessageBus, AgentBusError
+from agents.learner import ContextLearner
 from agents.miss_minutes_agent import MissMinutesAgent
 
 def __getattr__(name: str):
@@ -30,6 +31,7 @@ __all__ = [
     "AgentAuditLogger",
     "AgentMessageBus",
     "AgentBusError",
+    "ContextLearner",
     "MissMinutesAgent",
     "Jarvis",
     "JarvisAgent",

@@ -191,6 +191,29 @@ class MockActionExecutor:
                 simulated=True,
             )
 
+        if cap == CapabilityType.READ_SCREEN:
+            return CapabilityResult(
+                request_id=request.request_id,
+                capability=cap,
+                success=True,
+                output={
+                    "action": "read_screen",
+                    "active_window": "Mock Desktop Window",
+                    "extracted_text": "Simulated screen OCR text.",
+                },
+                simulated=True,
+            )
+
+        if cap == CapabilityType.RESEARCH_EXPLAIN:
+            topic = request.query or request.target or "topic"
+            return CapabilityResult(
+                request_id=request.request_id,
+                capability=cap,
+                success=True,
+                output={"action": "research_explain", "topic": topic, "summary": f"Simulated research summary for {topic}."},
+                simulated=True,
+            )
+
         return CapabilityResult(
             request_id=request.request_id,
             capability=cap,

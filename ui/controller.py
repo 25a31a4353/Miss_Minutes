@@ -117,7 +117,7 @@ class MissMinutesController(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
 
         # Compact size
-        self.setFixedSize(315, 415)
+        self.setFixedSize(310, 415)
         self.setStyleSheet(Theme.controller_stylesheet())
 
         self._build_ui()

@@ -12,9 +12,12 @@ Responsibilities:
 
 from __future__ import annotations
 
+import logging
 import re
 import sys
-from typing import Optional
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 from PySide6.QtCore import QObject, QPoint, QTimer
 from PySide6.QtGui import QGuiApplication
@@ -247,6 +250,7 @@ class MissMinutesApp(QObject):
                 audio_data=raw_wav,
                 language_hint=language_hint,
                 is_online=True,
+                speak=False,
             )
 
             if not res.success:
@@ -257,27 +261,36 @@ class MissMinutesApp(QObject):
                 self._state_machine.transition_to(AssistantState.IDLE, "Ready and listening...")
                 return res
 
+            lang_val = res.language.value if hasattr(res.language, "value") else str(res.language)
+            speech_lang = "te" if lang_val in ("te", "te-en") else "en"
+            logger.info("Voice understood (%s): %r -> intent=%s", lang_val, res.raw_transcript, res.intent.intent.value)
 
             # 4. Sequential Turn-Taking Speech Output (Miss Minutes then Jarvis)
             # Step 4a: Miss Minutes speaks first
             if res.miss_minutes_response:
+                self._overlay.set_active_agent("miss_minutes")
                 self._state_machine.transition_to(
                     AssistantState.SPEAKING,
                     f"Miss Minutes: {res.miss_minutes_response}",
+                )
+                self._overlay._bubble.update_dialogue(
+                    f"Miss Minutes: {res.miss_minutes_response}",
+                    user_prompt=res.raw_transcript[:36],
                 )
                 QCoreApplication.processEvents()
                 try:
                     self._voice_service.speak_text_blocking(
                         res.miss_minutes_response,
                         agent_name="miss_minutes",
-                        language="te",
+                        language=speech_lang,
                     )
                 except Exception as exc:
                     logger.debug("Miss Minutes TTS error: %s", exc)
 
             # Step 4b: Jarvis speaks second (turn-taking)
             if res.jarvis_response:
-                time.sleep(0.3)
+                time.sleep(0.25)
+                self._overlay.set_active_agent("jarvis")
                 self._state_machine.transition_to(
                     AssistantState.SPEAKING,
                     f"Jarvis: {res.jarvis_response}",
@@ -287,10 +300,12 @@ class MissMinutesApp(QObject):
                     self._voice_service.speak_text_blocking(
                         res.jarvis_response,
                         agent_name="jarvis",
-                        language="te",
+                        language=speech_lang,
                     )
                 except Exception as exc:
                     logger.debug("Jarvis TTS error: %s", exc)
+
+            self._overlay.set_active_agent("both" if res.jarvis_response else "miss_minutes")
 
             # Step 5: Check if quiet mode was requested
             intent_type = res.intent.intent.value if hasattr(res.intent, "intent") else ""
@@ -344,35 +359,46 @@ class MissMinutesApp(QObject):
         if hasattr(self, "_continuous_listener"):
             self._continuous_listener.pause_listening()
 
+        speech_thread_started = False
         try:
-            res = self._pipeline.execute_pipeline(command_text, is_online=True)
+            res = self._pipeline.execute_pipeline(command_text, is_online=True, speak=False)
 
             if not res.success:
                 self._state_machine.trigger_error_feedback(res.error_message or "Execution failed.")
                 return res
+
+            lang_val = res.language.value if hasattr(res.language, "value") else str(res.language)
+            speech_lang = "te" if lang_val in ("te", "te-en") else "en"
 
             # Sequential Turn-Taking Speech Output (Miss Minutes then Jarvis) in daemon thread
             import threading
             def _speak_responses():
                 try:
                     if res.miss_minutes_response:
+                        self._overlay.set_active_agent("miss_minutes")
                         self._voice_service.speak_text_blocking(
                             res.miss_minutes_response,
                             agent_name="miss_minutes",
-                            language="te",
+                            language=speech_lang,
                         )
                     if res.jarvis_response:
                         import time
                         time.sleep(0.2)
+                        self._overlay.set_active_agent("jarvis")
                         self._voice_service.speak_text_blocking(
                             res.jarvis_response,
                             agent_name="jarvis",
-                            language="te",
+                            language=speech_lang,
                         )
                 except Exception as exc:
                     logger.debug("Text interaction speech error: %s", exc)
+                finally:
+                    self._overlay.set_active_agent("miss_minutes")
+                    if hasattr(self, "_continuous_listener"):
+                        self._continuous_listener.resume_listening()
 
             threading.Thread(target=_speak_responses, daemon=True).start()
+            speech_thread_started = True
 
             # Check quiet mode
             intent_type = res.intent.intent.value if hasattr(res.intent, "intent") else ""
@@ -395,7 +421,7 @@ class MissMinutesApp(QObject):
             return res
 
         finally:
-            if hasattr(self, "_continuous_listener"):
+            if not speech_thread_started and hasattr(self, "_continuous_listener"):
                 self._continuous_listener.resume_listening()
 
 
@@ -557,10 +583,15 @@ class MissMinutesApp(QObject):
         def _speak():
             mm_text = "Hey! Nenu Miss Minutes ni. Enti ivala chala workload undhi anukunta! Neeku eh help kaavalo cheppu, seconds lo complete chesi pedathanu."
             jarvis_text = "Exactly ma'am. Jarvis here, systems fully operational. Just command ivvandi sir, seconds lo take care chestham."
+            if hasattr(self, "_continuous_listener"):
+                self._continuous_listener.pause_listening()
             try:
                 self._voice_service.speak_turn_taking(mm_text, jarvis_text, language="te")
             except Exception as e:
                 logger.debug("Welcome dialogue error: %s", e)
+            finally:
+                if hasattr(self, "_continuous_listener"):
+                    self._continuous_listener.resume_listening()
         threading.Thread(target=_speak, daemon=True).start()
         self._state_machine.transition_to(AssistantState.IDLE, "Ready and listening...")
 

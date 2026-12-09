@@ -120,11 +120,14 @@ class EdgeTTSProvider(TextToSpeechProvider):
             return b"".join(chunks)
 
         # In Phase 4, synthesis is callable in synchronous context
+        coro = _run_synthesis()
         try:
-            audio_bytes = asyncio.run(_run_synthesis())
+            audio_bytes = asyncio.run(coro)
         except Exception as exc:
             logger.error("edge-tts synthesis failed: %s", exc)
             raise RuntimeError(f"edge-tts error: {exc}") from exc
+        finally:
+            coro.close()
 
         # Cache result (LRU eviction if at capacity)
         if len(self._cache) >= self._cache_size:
@@ -179,3 +182,41 @@ class MockTTSProvider(TextToSpeechProvider):
             duration_seconds=1.0,
             text=text,
         )
+
+
+class ResilientTTSProvider(TextToSpeechProvider):
+    """
+    Wraps a primary TTS provider (e.g. EdgeTTSProvider) with a safe fallback
+    (e.g. MockTTSProvider) when offline or network-restricted.
+    """
+
+    def __init__(self, primary: TextToSpeechProvider, fallback: TextToSpeechProvider, cooldown_seconds: float = 60.0):
+        self._primary = primary
+        self._fallback = fallback
+        self._cooldown_seconds = cooldown_seconds
+        self._primary_cooldown_until: float = 0.0
+
+    @property
+    def provider_id(self) -> str:
+        import time
+        if self._primary.is_available() and time.time() >= self._primary_cooldown_until:
+            return self._primary.provider_id
+        return self._fallback.provider_id
+
+    def is_available(self) -> bool:
+        return self._primary.is_available() or self._fallback.is_available()
+
+    def synthesize(
+        self,
+        text: str,
+        voice_profile: Optional[AgentVoiceProfile] = None,
+        language: str = "en",
+    ) -> TTSAudioResult:
+        import time
+        if self._primary.is_available() and time.time() >= self._primary_cooldown_until:
+            try:
+                return self._primary.synthesize(text, voice_profile=voice_profile, language=language)
+            except Exception as exc:
+                logger.warning("Primary TTS %s failed (%s); falling back to %s.", self._primary.provider_id, exc, self._fallback.provider_id)
+                self._primary_cooldown_until = time.time() + self._cooldown_seconds
+        return self._fallback.synthesize(text, voice_profile=voice_profile, language=language)

@@ -40,6 +40,27 @@ def _parse_int(value: Optional[str], default: int = 10) -> int:
         return default
 
 
+_PLACEHOLDER_PATTERNS = (
+    "your_",
+    "replace_me",
+    "changeme",
+    "placeholder",
+    "<your",
+    "insert_your",
+)
+
+
+def is_placeholder_secret(value: Optional[str]) -> bool:
+    """Returns True if a secret/key value is empty or an example template placeholder."""
+    if not value:
+        return True
+    cleaned = value.strip()
+    if not cleaned:
+        return True
+    lower = cleaned.lower()
+    return any(lower.startswith(p) or p in lower for p in _PLACEHOLDER_PATTERNS)
+
+
 @dataclass(frozen=True)
 class AppSettings:
     """Immutable application settings container."""
@@ -142,8 +163,10 @@ def load_settings(env_path: Optional[Path | str] = None) -> AppSettings:
         return os.environ.get(key, env_vars.get(key, default))
 
     def get_opt_val(key: str) -> Optional[str]:
-        val = os.environ.get(key, env_vars.get(key, ""))
-        return val.strip() if val.strip() else None
+        val = os.environ.get(key, env_vars.get(key, "")).strip()
+        if not val or is_placeholder_secret(val):
+            return None
+        return val
 
     # Custom or home data directory
     data_dir_str = get_val("APP_DATA_DIR", "")

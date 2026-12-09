@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from typing import Any, List, Optional, Type, TypeVar
 import requests
 from pydantic import BaseModel
@@ -36,10 +37,13 @@ class FreeIntelligenceProvider(AIProvider):
     def __init__(
         self,
         default_model: str = DEFAULT_FREE_MODEL,
-        timeout: float = 3.5,
+        timeout: float = 5.0,
+        cooldown_seconds: float = 30.0,
     ):
         self._default_model = default_model
         self._timeout = timeout
+        self._cooldown_seconds = cooldown_seconds
+        self._cooldown_until: float = 0.0
         self._session = requests.Session()
 
     @property
@@ -47,8 +51,11 @@ class FreeIntelligenceProvider(AIProvider):
         return "free_intelligence"
 
     def is_available(self) -> bool:
-        """Always active and usable when network is present."""
-        return True
+        """Active when network is reachable and not in failure cooldown."""
+        return time.time() >= self._cooldown_until
+
+    def _trip_cooldown(self) -> None:
+        self._cooldown_until = time.time() + self._cooldown_seconds
 
     def generate_response(
         self,
@@ -88,9 +95,12 @@ class FreeIntelligenceProvider(AIProvider):
                     model_used=model,
                     finish_reason="stop",
                 )
-            else:
-                raise AIProviderError(f"Free intelligence endpoint HTTP {resp.status_code}: {resp.text[:100]}")
+            self._trip_cooldown()
+            raise AIProviderError(f"Free intelligence endpoint HTTP {resp.status_code}: {resp.text[:100]}")
+        except AIProviderError:
+            raise
         except Exception as exc:
+            self._trip_cooldown()
             logger.debug("Free intelligence provider network error: %s", exc)
             raise AIProviderError(f"Free intelligence unavailable: {exc}") from exc
 
@@ -133,11 +143,14 @@ class FreeIntelligenceProvider(AIProvider):
                     model_used=model,
                     finish_reason="stop",
                 )
+            self._trip_cooldown()
+            raise AIProviderError(f"Free intelligence chat HTTP {resp.status_code}: {resp.text[:100]}")
+        except AIProviderError:
+            raise
         except Exception as exc:
+            self._trip_cooldown()
             logger.debug("Free intelligence chat error: %s", exc)
-
-        # Fallback to combining messages into single prompt
-        return super().generate_chat_response(messages, config=config)
+            raise AIProviderError(f"Free intelligence unavailable: {exc}") from exc
 
     def generate_structured(
         self,

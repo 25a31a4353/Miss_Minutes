@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import sys
+import time
 from typing import Optional
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, Signal, QTimer
@@ -27,6 +28,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
+    QGuiApplication,
     QMouseEvent,
     QPaintEvent,
     QPainter,
@@ -167,10 +169,13 @@ class MissMinutesOverlay(QWidget):
         self._state_machine.state_changed.connect(self._on_state_changed)
         self._state_machine.status_message_changed.connect(self._on_status_message_changed)
 
-        # Animation state
+        # Animation & dual-agent synchronization state
         self._anim_phase = 0.0
-        self._blink_counter = 0
+        self._last_tick_time = time.perf_counter()
+        self._blink_elapsed = 0.0
         self._is_blinking = False
+        self._active_agent: str = "miss_minutes"  # "miss_minutes" | "jarvis" | "both"
+        self._active_interval_ms = self._detect_display_interval_ms()
 
         # Dialogue timeout timer: hides dialogue after inactivity in IDLE state
         self._bubble_timer = QTimer(self)
@@ -178,10 +183,10 @@ class MissMinutesOverlay(QWidget):
         self._bubble_timer.setInterval(7000)
         self._bubble_timer.timeout.connect(self._on_bubble_timeout)
 
-        # High-smoothness lightweight animation loop (~32 FPS, 31ms interval)
+        # Display-aligned adaptive animation loop (60FPS / 120Hz active, low-CPU idle/sleep)
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(31)
         self._anim_timer.timeout.connect(self._on_anim_tick)
+        self._sync_timer_pacing()
 
         if not self._reduced_motion:
             self._anim_timer.start()
@@ -202,8 +207,56 @@ class MissMinutesOverlay(QWidget):
         if self._reduced_motion:
             self._anim_timer.stop()
         else:
+            self._last_tick_time = time.perf_counter()
+            self._sync_timer_pacing()
             self._anim_timer.start()
         self.update()
+
+    @property
+    def active_agent(self) -> str:
+        return self._active_agent
+
+    def set_active_agent(self, agent: str) -> None:
+        """Highlights the active speaker/worker ('miss_minutes', 'jarvis', or 'both')."""
+        norm = agent.strip().lower() if agent else "miss_minutes"
+        if norm not in ("miss_minutes", "jarvis", "both"):
+            norm = "miss_minutes"
+        if self._active_agent != norm:
+            self._active_agent = norm
+            self.update()
+
+    @staticmethod
+    def _detect_display_interval_ms() -> int:
+        """Aligns active animation FPS to the laptop display refresh rate (60Hz->16ms, 120Hz+->8ms)."""
+        try:
+            screen = QGuiApplication.primaryScreen()
+            if screen is not None:
+                hz = float(screen.refreshRate() or 60.0)
+                if hz >= 110.0:
+                    return 8   # ~120 FPS on 120Hz+ displays
+                if hz >= 85.0:
+                    return 11  # ~90 FPS
+        except Exception:
+            pass
+        return 16  # Crisp 60 FPS on standard 60Hz laptop panels
+
+    def _sync_timer_pacing(self) -> None:
+        """
+        Adaptive frame pacing:
+        - OFFLINE: 1000ms (1 FPS sleep, ~0% CPU burden)
+        - IDLE: 33ms (~30 FPS calm breathing)
+        - Active states: 16ms (60 FPS) or 8ms (120Hz) precise timer
+        """
+        state = self._state_machine.current_state
+        if state == AssistantState.OFFLINE:
+            self._anim_timer.setTimerType(Qt.TimerType.CoarseTimer)
+            self._anim_timer.setInterval(1000)
+        elif state == AssistantState.IDLE:
+            self._anim_timer.setTimerType(Qt.TimerType.CoarseTimer)
+            self._anim_timer.setInterval(33)
+        else:
+            self._anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
+            self._anim_timer.setInterval(self._active_interval_ms)
 
     # --- Windows Native Hit-Testing (Click-through for transparent corners) ---
 
@@ -243,9 +296,21 @@ class MissMinutesOverlay(QWidget):
         return QRect(102, 130, 44, 38)
 
     def _sync_bubble_position(self) -> None:
-        """Keeps the companion speech bubble aligned beside Miss Minutes."""
-        if self._bubble.isVisible():
-            self._bubble.move(self.x() + self.width() + 6, self.y() + 12)
+        """Keeps the companion speech bubble aligned beside Miss Minutes and clamped inside the screen."""
+        if not self._bubble.isVisible():
+            return
+        bx = self.x() + self.width() + 6
+        by = self.y() + 12
+        try:
+            screen = QGuiApplication.screenAt(self.pos()) or QGuiApplication.primaryScreen()
+            if screen is not None:
+                geom = screen.availableGeometry()
+                if bx + self._bubble.width() > geom.right() - 8:
+                    bx = max(geom.left() + 8, self.x() - self._bubble.width() - 6)
+                by = max(geom.top() + 8, min(by, geom.bottom() - self._bubble.height() - 8))
+        except Exception:
+            pass
+        self._bubble.move(bx, by)
 
     # --- State & Message Handlers ---
 
@@ -253,7 +318,13 @@ class MissMinutesOverlay(QWidget):
         cfg = get_visual_config(new_state)
         self._update_tooltip()
         self._anim_phase = 0.0
+        self._last_tick_time = time.perf_counter()
         self._is_blinking = False
+        if new_state in (AssistantState.WORKING, AssistantState.VALIDATING):
+            self._active_agent = "both"
+        elif new_state in (AssistantState.IDLE, AssistantState.OFFLINE):
+            self._active_agent = "miss_minutes"
+        self._sync_timer_pacing()
 
         user_prompt = ""
         dialogue = cfg.dialogue
@@ -307,19 +378,24 @@ class MissMinutesOverlay(QWidget):
         if self._reduced_motion:
             return
 
+        now = time.perf_counter()
+        dt = max(0.001, min(0.1, now - self._last_tick_time))
+        self._last_tick_time = now
+
         state = self._state_machine.current_state
         if state == AssistantState.OFFLINE:
-            self._anim_phase = (self._anim_phase + 0.02) % (2.0 * math.pi)
+            self._anim_phase = (self._anim_phase + 0.6 * dt) % (2.0 * math.pi)
         else:
-            self._anim_phase = (self._anim_phase + 0.075) % (2.0 * math.pi)
+            # Smooth time-delta angular velocity (~2.4 rad/s regardless of 60Hz vs 120Hz)
+            self._anim_phase = (self._anim_phase + 2.4 * dt) % (2.0 * math.pi)
 
-            # Natural blinking logic every ~90-100 frames (~3.5 seconds)
-            self._blink_counter += 1
-            if self._blink_counter > 95:
+            # Natural blinking every ~3.2 seconds (time-based, invariant to FPS)
+            self._blink_elapsed += dt
+            if self._blink_elapsed >= 3.2:
                 self._is_blinking = True
-                if self._blink_counter > 99:
+                if self._blink_elapsed >= 3.34:
                     self._is_blinking = False
-                    self._blink_counter = 0
+                    self._blink_elapsed = 0.0
 
         self.update()
 
@@ -535,8 +611,56 @@ class MissMinutesOverlay(QWidget):
         # 12. State Prop (Soundwaves, Thought Cloud, Spinning Gears, Checkmark, etc.)
         self._draw_prop(painter, cx, cy, cfg, pulse)
 
+        # 12b. Synchronized Jarvis Companion Hologram Orb (active during delegation/working/Jarvis turns)
+        if state != AssistantState.OFFLINE and (
+            self._active_agent in ("jarvis", "both")
+            or state in (AssistantState.WORKING, AssistantState.VALIDATING, AssistantState.THINKING)
+        ):
+            self._draw_jarvis_companion_orb(painter, cx - 48.0, cy - 38.0, state)
+
         # 13. Floating Status Pill (Anchored underneath character)
         self._draw_status_pill(painter, cfg, state)
+
+    def _draw_jarvis_companion_orb(self, painter: QPainter, jx: float, jy: float, state: AssistantState) -> None:
+        """
+        Draws Jarvis's compact cyan holographic arc-orb when Jarvis is actively
+        validating, researching, executing, or speaking alongside Miss Minutes.
+        """
+        is_jarvis_speaking = (self._active_agent == "jarvis" and state == AssistantState.SPEAKING)
+        pulse = 1.0 + (0.18 * math.sin(self._anim_phase * 3.0) if not self._reduced_motion else 0.0)
+        core_r = 7.5 * pulse
+
+        # Soft cyan outer aura
+        grad = QRadialGradient(jx, jy, core_r * 2.2)
+        grad.setColorAt(0.2, QColor(56, 189, 248, 210 if is_jarvis_speaking else 145))
+        grad.setColorAt(1.0, QColor(56, 189, 248, 0))
+        painter.setBrush(QBrush(grad))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(QRectF(jx - core_r * 2.2, jy - core_r * 2.2, core_r * 4.4, core_r * 4.4))
+
+        # Rotating HUD arcs
+        painter.save()
+        painter.translate(jx, jy)
+        rot_deg = math.degrees(self._anim_phase * 2.2) if not self._reduced_motion else 25.0
+        painter.rotate(rot_deg)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor("#38bdf8"), 1.6))
+        ring_r = core_r + 3.0
+        painter.drawArc(QRectF(-ring_r, -ring_r, ring_r * 2, ring_r * 2), 15 * 16, 110 * 16)
+        painter.drawArc(QRectF(-ring_r, -ring_r, ring_r * 2, ring_r * 2), 195 * 16, 110 * 16)
+        painter.restore()
+
+        # Inner precision core + 'J' monogram
+        painter.setBrush(QBrush(QColor("#0c4a6e")))
+        painter.setPen(QPen(QColor("#7dd3fc"), 1.3))
+        painter.drawEllipse(QRectF(jx - core_r, jy - core_r, core_r * 2, core_r * 2))
+        font = painter.font()
+        font.setFamily("Segoe UI")
+        font.setPointSize(7)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QPen(QColor("#e0f2fe")))
+        painter.drawText(QRectF(jx - core_r, jy - core_r, core_r * 2, core_r * 2), Qt.AlignmentFlag.AlignCenter, "J")
 
     # --- Sunburst Rays (TVA Clock Halo) ---
 
